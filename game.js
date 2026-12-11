@@ -3,7 +3,7 @@ import * as THREE from "three";
 /* ============================================================
    Mont-Blanc Express - le jeu
    Donnees : (c) contributeurs OpenStreetMap (ODbL) via Overpass API
-   Relief  : Mapzen Terrain Tiles / AWS Open Data (terrarium)
+   Relief  : Mapzen Terrain Tiles (AWS), secours Open-Meteo / OpenTopoData (Copernicus, SRTM)
    Fonds   : IGN Geoplateforme (FR) & Swisstopo (CH), references carto
    ============================================================ */
 
@@ -17,6 +17,8 @@ const REL_FR = 6690550;
 const REL_CH = 6690551;
 const TILE_Z = 11;
 const ELEV_URL = (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
+const ELEV_EXAG = 1.7;
+const ELEV_API = { grid: null, mode: "tiles" };
 
 const FALLBACK_STOPS = [
   ["Saint-Gervais-les-Bains - Le Fayet", 45.9066338, 6.7012241, 2, 1],
@@ -117,12 +119,12 @@ function loadTile(z, x, y) {
     img.onload = done;
     img.onerror = () => { settled = true; tileCache.set(key, null); resolve(); };
     img.src = ELEV_URL(z, x, y);
-    setTimeout(done, 20000);
+    setTimeout(done, 8000);
   });
   tilePending.set(key, p);
   return p;
 }
-function rawHeight(lat, lon) {
+function tileHeight(lat, lon) {
   const fx = ((lon + 180) / 360) * 2 ** TILE_Z;
   const s = Math.sin((lat * Math.PI) / 180);
   const fy = (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * 2 ** TILE_Z;
@@ -135,9 +137,23 @@ function rawHeight(lat, lon) {
   const h00 = h[y0 * 256 + x0], h10 = h[y0 * 256 + x0 + 1], h01 = h[(y0 + 1) * 256 + x0], h11 = h[(y0 + 1) * 256 + x0 + 1];
   return h00 * (1 - dx) * (1 - dy) + h10 * dx * (1 - dy) + h01 * (1 - dx) * dy + h11 * dx * dy;
 }
+function gridHeight(lat, lon) {
+  const g = ELEV_API.grid;
+  if (!g) return null;
+  const cx = Math.min(g.nx - 1.001, Math.max(0, (lon - g.lon0) / g.dLon));
+  const cy = Math.min(g.ny - 1.001, Math.max(0, (lat - g.lat0) / g.dLat));
+  const x0 = Math.floor(cx), y0 = Math.floor(cy), dx = cx - x0, dy = cy - y0;
+  const at = (yy, xx) => g.data[yy * g.nx + xx];
+  return at(y0, x0) * (1 - dx) * (1 - dy) + at(y0, x0 + 1) * dx * (1 - dy) + at(y0 + 1, x0) * (1 - dx) * dy + at(y0 + 1, x0 + 1) * dx * dy;
+}
+function rawHeight(lat, lon) {
+  const v = tileHeight(lat, lon);
+  if (v !== null) return v;
+  return gridHeight(lat, lon);
+}
 function heightAt(lat, lon) {
   const v = rawHeight(lat, lon);
-  return v === null ? 800 : Math.max(0, v);
+  return (v === null ? 800 : Math.max(0, v)) * ELEV_EXAG;
 }
 
 function overpassQuery(query) {
@@ -302,16 +318,90 @@ function buildSamples() {
   });
 }
 async function loadTiles() {
-  let done = 0;
+  let done = 0, anyOk = false;
   for (let i = 0; i < S._tiles.length; i += 12) {
     const chunk = S._tiles.slice(i, i + 12);
     await Promise.all(chunk.map((t) => { const parts = t.split("/"); return loadTile(TILE_Z, +parts[0], +parts[1]); }));
+    anyOk = anyOk || chunk.some((t) => tileCache.get(t));
     done += chunk.length;
     progress(30 + (done / S._tiles.length) * 40, `Relief : ${done}/${S._tiles.length} tuiles`);
+    if (!anyOk && done >= 12) break;
   }
+  if (!anyOk) for (const t of S._tiles) if (!tileCache.has(t)) tileCache.set(t, null);
 }
 function bakeElevation() {
-  for (const s of S.samples) s.y = heightAt(s.lat, s.lon);
+  for (const s of S.samples) {
+    const h = rawHeight(s.lat, s.lon);
+    s.h = h === null ? 800 : Math.max(0, h);
+    s.y = s.h * ELEV_EXAG;
+  }
+}
+function fetchElevOpenMeteo(lats, lons) {
+  const url = `https://api.open-meteo.com/v1/elevation?latitude=${lats.join(",")}&longitude=${lons.join(",")}`;
+  return fetch(url, { signal: AbortSignal.timeout(30000) })
+    .then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then((j) => {
+      if (!j.elevation || j.elevation.length !== lats.length) throw new Error("open-meteo: reponse incomplete");
+      return j.elevation.map((e) => (e == null ? 800 : e));
+    });
+}
+async function fetchElevOpenTopo(lats, lons) {
+  const locs = lats.map((a, i) => `${a.toFixed(5)},${lons[i].toFixed(5)}`).join("|");
+  const url = `https://api.opentopodata.org/v1/srtm90m?locations=${locs}`;
+  const r = await fetch(url, { signal: AbortSignal.timeout(30000) });
+  if (!r.ok) throw new Error(r.status);
+  const j = await r.json();
+  if (!j.results) throw new Error("opentopodata: reponse incomplete");
+  return j.results.map((x) => (x.elevation == null ? 800 : x.elevation));
+}
+async function loadElevGrid() {
+  let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+  for (const p of S.track) {
+    minLat = Math.min(minLat, p.lat); maxLat = Math.max(maxLat, p.lat);
+    minLon = Math.min(minLon, p.lon); maxLon = Math.max(maxLon, p.lon);
+  }
+  minLat -= 0.07; maxLat += 0.07; minLon -= 0.09; maxLon += 0.11;
+  const nx = 72, ny = 56;
+  const g = { nx, ny, lat0: minLat, dLat: (maxLat - minLat) / (ny - 1), lon0: minLon, dLon: (maxLon - minLon) / (nx - 1), data: new Float32Array(nx * ny) };
+  const pts = [];
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) pts.push([minLat + j * g.dLat, minLon + i * g.dLon]);
+  const CH = 100;
+  const batches = [];
+  for (let i = 0; i < pts.length; i += CH) batches.push(pts.slice(i, i + CH));
+  let provider = "meteo", done = 0, failed = 0;
+  const sleep = (ms) => new Promise((r2) => setTimeout(r2, ms));
+  const runBatch = async (b) => {
+    const lats = b.map((p) => p[0]), lons = b.map((p) => p[1]);
+    if (provider === "meteo") {
+      try { return await fetchElevOpenMeteo(lats, lons); }
+      catch (e) { provider = "topo"; }
+    }
+    try { return await fetchElevOpenTopo(lats, lons); }
+    catch (e) { failed++; return b.map(() => 800); }
+  };
+  const PAR = 5;
+  for (let i = 0; i < batches.length; i += PAR) {
+    const slice = batches.slice(i, i + PAR);
+    const res = await Promise.all(slice.map((b, k) => (provider === "topo" ? sleep(k * 1100).then(() => runBatch(b)) : runBatch(b))));
+    res.forEach((vals, k) => {
+      const b = slice[k];
+      b.forEach((p, n2) => { g.data[Math.round((p[0] - minLat) / g.dLat) * nx + Math.round((p[1] - minLon) / g.dLon)] = vals[n2]; });
+    });
+    done += slice.length;
+    progress(30 + (done / batches.length) * 40, `Relief (API ${provider === "topo" ? "OpenTopoData" : "Open-Meteo"}) : ${done}/${batches.length} lots`);
+  }
+  if (failed >= batches.length - 1) { ELEV_API.grid = null; return; }
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const v = g.data[j * nx + i];
+    if (!v && v !== 0) g.data[j * nx + i] = 800;
+  }
+  ELEV_API.grid = g;
+  ELEV_API.mode = "grid";
+}
+async function ensureElevation() {
+  const good = S._tiles.filter((t) => tileCache.get(t)).length;
+  if (S._tiles.length && good / S._tiles.length >= 0.5) { ELEV_API.mode = "tiles"; return; }
+  await loadElevGrid();
 }
 function idxAt(s) {
   s = Math.max(0, Math.min(S.total, s));
@@ -329,7 +419,7 @@ function posAt(s) {
 }
 function gradeAt(s) {
   const d = 60, i0 = idxAt(Math.max(0, s - d)), i1 = idxAt(Math.min(S.total, s + d));
-  const dy = S.samples[i1].y - S.samples[i0].y;
+  const dy = S.samples[i1].h - S.samples[i0].h;
   const ds = Math.max(1, S.cum[i1] - S.cum[i0]);
   return dy / ds;
 }
@@ -357,13 +447,24 @@ function initScene() {
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   $("app").appendChild(renderer.domElement);
   scene = new THREE.Scene();
-  scene.background = new THREE.Color(0xbad7f2);
-  scene.fog = new THREE.Fog(0xbad7f2, 4000, 16000);
-  camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 0.5, 30000);
-  scene.add(new THREE.HemisphereLight(0xcfe5ff, 0x5a6a52, 1.0));
-  const sun = new THREE.DirectionalLight(0xfff2dd, 1.6);
-  sun.position.set(3000, 5000, 2000);
+  scene.background = new THREE.Color(0xcfe2f6);
+  scene.fog = new THREE.Fog(0xcfe2f6, 5000, 26000);
+  camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 0.5, 40000);
+  scene.add(new THREE.HemisphereLight(0xbfd9ff, 0x54624a, 1.15));
+  const sun = new THREE.DirectionalLight(0xfff0d8, 2.0);
+  sun.position.set(-4000, 6500, 3500);
   scene.add(sun);
+  const skyGeo = new THREE.SphereGeometry(24000, 24, 14);
+  const skyTop = new THREE.Color(0x2f6fce), skyMid = new THREE.Color(0x9cc4ee), skyBot = new THREE.Color(0xdceafc);
+  const skyCols = new Float32Array(skyGeo.attributes.position.count * 3);
+  const sp = skyGeo.attributes.position;
+  for (let i = 0; i < sp.count; i++) {
+    const t = Math.max(-0.2, Math.min(1, sp.getY(i) / 24000));
+    const c = t > 0.22 ? skyMid.clone().lerp(skyTop, (t - 0.22) / 0.78) : skyBot.clone().lerp(skyMid, Math.max(0, (t + 0.2) / 0.42));
+    skyCols[i * 3] = c.r; skyCols[i * 3 + 1] = c.g; skyCols[i * 3 + 2] = c.b;
+  }
+  skyGeo.setAttribute("color", new THREE.BufferAttribute(skyCols, 3));
+  scene.add(new THREE.Mesh(skyGeo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide, fog: false, depthWrite: false })));
   addEventListener("resize", () => {
     camera.aspect = innerWidth / innerHeight;
     camera.updateProjectionMatrix();
@@ -390,7 +491,7 @@ function buildTerrain() {
     minLat = Math.min(minLat, p.lat); maxLat = Math.max(maxLat, p.lat);
     minLon = Math.min(minLon, p.lon); maxLon = Math.max(maxLon, p.lon);
   }
-  minLat -= 0.045; maxLat += 0.045; minLon -= 0.06; maxLon += 0.06;
+  minLat -= 0.055; maxLat += 0.055; minLon -= 0.075; maxLon += 0.095;
   const N = 300;
   const c0 = llToXZ(maxLat, minLon), c1 = llToXZ(minLat, maxLon);
   const geo = new THREE.BufferGeometry();
@@ -409,11 +510,11 @@ function buildTerrain() {
       const h = heightAt(lat, lon);
       pos[vi] = ll.x; pos[vi + 1] = h; pos[vi + 2] = ll.z;
       let c;
-      if (h > 2650) c = cSnow;
-      else if (h > 2150) c = cRock.clone().lerp(cSnow, Math.min(1, (h - 2150) / 500));
-      else if (h > 1500) c = cGreen.clone().lerp(cRock, Math.min(1, (h - 1500) / 650));
+      if (h > 2500) c = cSnow;
+      else if (h > 2000) c = cRock.clone().lerp(cSnow, Math.min(1, (h - 2000) / 500));
+      else if (h > 1450) c = cGreen.clone().lerp(cRock, Math.min(1, (h - 1450) / 550));
       else c = cField.clone().lerp(cGreen, Math.min(1, h / 900));
-      if (h < 2400 && pointInForests(lat, lon)) c.lerp(cForest, 0.75);
+      if (h < 2350 && pointInForests(lat, lon)) c.lerp(cForest, 0.75);
       col[vi] = c.r; col[vi + 1] = c.g; col[vi + 2] = c.b;
       vi += 3;
     }
@@ -440,7 +541,7 @@ function buildTrees() {
   trunkGeo.translate(0, 0.8, 0);
   const coneMat = new THREE.MeshLambertMaterial({ color: 0x1e3d20 });
   const trunkMat = new THREE.MeshLambertMaterial({ color: 0x4a3524 });
-  const cap = 6000;
+  const cap = 9000;
   const cone = new THREE.InstancedMesh(coneGeo, coneMat, cap);
   const trunk = new THREE.InstancedMesh(trunkGeo, trunkMat, cap);
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), pv = new THREE.Vector3();
@@ -465,7 +566,7 @@ function buildTrees() {
       }
       if (!inside) continue;
       const h = heightAt(lat, lon);
-      if (h > 2050 || h < 500) continue;
+      if (h > 2150 || h < 450) continue;
       const ll = llToXZ(lat, lon);
       pv.set(ll.x, h, ll.z);
       q.identity();
@@ -1218,6 +1319,7 @@ function backToMenu() {
   initScene();
   buildSamples();
   await loadTiles();
+  await ensureElevation();
   progress(72, "Assemblage du relief...");
   bakeElevation();
   buildTerrain();
