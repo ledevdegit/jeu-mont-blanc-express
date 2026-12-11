@@ -17,8 +17,34 @@ const REL_FR = 6690550;
 const REL_CH = 6690551;
 const TILE_Z = 11;
 const ELEV_URL = (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
-const ELEV_EXAG = 1.7;
+const ELEV_EXAG = 2.2;
 const ELEV_API = { grid: null, mode: "tiles" };
+
+const MARGIN_LAT = 0.1, MARGIN_LON_W = 0.11, MARGIN_LON_E = 0.14;
+function fbm2(x, y, seed) {
+  let a = 0, amp = 1, f = 1, tot = 0;
+  for (let o = 0; o < 4; o++) {
+    const s = Math.sin(x * f * 127.1 + y * f * 311.7 + (seed + o) * 74.7) * 43758.5453;
+    a += ((s - Math.floor(s)) * 2 - 1) * amp;
+    tot += amp; amp *= 0.5; f *= 2.13;
+  }
+  return a / tot;
+}
+function trackDistApprox(lat, lon) {
+  let best = 1e9;
+  const step = Math.max(1, Math.floor(S.track.length / 240));
+  for (let i = 0; i < S.track.length; i += step) {
+    const d = Math.hypot((S.track[i].lat - lat) * 111320, (S.track[i].lon - lon) * 111320 * COS0);
+    if (d < best) best = d;
+  }
+  return best;
+}
+function terrainDetail(lat, lon, h) {
+  if (h < 950) return 0;
+  const d = trackDistApprox(lat, lon);
+  const mask = Math.max(0, Math.min(1, (d - 180) / 500));
+  return mask * Math.min(1, (h - 950) / 900) * 30 * fbm2(lon * 55, lat * 55, 3);
+}
 
 const FALLBACK_STOPS = [
   ["Saint-Gervais-les-Bains - Le Fayet", 45.9066338, 6.7012241, 2, 1],
@@ -71,9 +97,9 @@ const FALLBACK_TRACK = [
 ];
 
 const RAMES = {
-  z600: { nom: "Z 600", annee: "1961 - PLM", vmax: 70, acc: 0.55, desc: "L'authentique", body: 0xb01126, band: 0xf3e9d2, roof: 0x777777 },
-  z800: { nom: "Z 800", annee: "1997 - ADTranz-Vevey", vmax: 70, acc: 0.75, desc: "Le cheval de bataille", body: 0xdadada, band: 0xc1121f, roof: 0x888888 },
-  z850: { nom: "Z 850", annee: "2006 - Stadler", vmax: 70, acc: 0.95, desc: "Panoramique", body: 0xc1121f, band: 0x1a1a1a, roof: 0xaaaaaa },
+  z600: { nom: "Z 600", annee: "1961 - PLM", vmax: 70, acc: 0.55, desc: "Rouge & crème - l'authentique", body: 0xc41e2f, band: 0xf3e9d2, roof: 0x8d8d8d, nose: 0xc41e2f, front: 0xf3e9d2 },
+  z800: { nom: "Z 800", annee: "1997 - ADTranz-Vevey", vmax: 70, acc: 0.75, desc: "Blanc & rouge - le cheval de bataille", body: 0xe9e9e6, band: 0xc1121f, roof: 0x8a8f94, nose: 0xc1121f, front: 0x22262b },
+  z850: { nom: "Z 850", annee: "2023 - Stadler", vmax: 70, acc: 0.95, desc: "Panoramique Mont-Blanc Express", body: 0xf2f2ef, band: 0x23272d, roof: 0x6e747b, nose: 0x23272d, front: 0xc1121f },
 };
 
 const LAT0 = 46.0, LON0 = 6.92, R_EARTH = 6378137;
@@ -308,8 +334,8 @@ function buildSamples() {
     minLon = Math.min(minLon, p.lon); maxLon = Math.max(maxLon, p.lon);
   }
   const tiles = new Set();
-  for (let x = tileX(minLon - 0.06, TILE_Z); x <= tileX(maxLon + 0.06, TILE_Z); x++)
-    for (let y = tileY(maxLat + 0.05, TILE_Z); y <= tileY(minLat - 0.05, TILE_Z); y++)
+  for (let x = tileX(minLon - 0.13, TILE_Z); x <= tileX(maxLon + 0.16, TILE_Z); x++)
+    for (let y = tileY(maxLat + 0.12, TILE_Z); y <= tileY(minLat - 0.12, TILE_Z); y++)
       tiles.add(`${x}/${y}`);
   S._tiles = [...tiles];
   S.samples = S.track.map((p) => {
@@ -360,8 +386,8 @@ async function loadElevGrid() {
     minLat = Math.min(minLat, p.lat); maxLat = Math.max(maxLat, p.lat);
     minLon = Math.min(minLon, p.lon); maxLon = Math.max(maxLon, p.lon);
   }
-  minLat -= 0.07; maxLat += 0.07; minLon -= 0.09; maxLon += 0.11;
-  const nx = 72, ny = 56;
+  minLat -= 0.12; maxLat += 0.12; minLon -= 0.13; maxLon += 0.16;
+  const nx = 104, ny = 80;
   const g = { nx, ny, lat0: minLat, dLat: (maxLat - minLat) / (ny - 1), lon0: minLon, dLon: (maxLon - minLon) / (nx - 1), data: new Float32Array(nx * ny) };
   const pts = [];
   for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) pts.push([minLat + j * g.dLat, minLon + i * g.dLon]);
@@ -491,7 +517,7 @@ function buildTerrain() {
     minLat = Math.min(minLat, p.lat); maxLat = Math.max(maxLat, p.lat);
     minLon = Math.min(minLon, p.lon); maxLon = Math.max(maxLon, p.lon);
   }
-  minLat -= 0.055; maxLat += 0.055; minLon -= 0.075; maxLon += 0.095;
+  minLat -= MARGIN_LAT; maxLat += MARGIN_LAT; minLon -= MARGIN_LON_W; maxLon += MARGIN_LON_E;
   const N = 300;
   const c0 = llToXZ(maxLat, minLon), c1 = llToXZ(minLat, maxLon);
   const geo = new THREE.BufferGeometry();
@@ -508,7 +534,7 @@ function buildTerrain() {
       const lon = minLon + i * lonStep;
       const ll = llToXZ(lat, lon);
       const h = heightAt(lat, lon);
-      pos[vi] = ll.x; pos[vi + 1] = h; pos[vi + 2] = ll.z;
+      pos[vi] = ll.x; pos[vi + 1] = h + terrainDetail(lat, lon, h / ELEV_EXAG); pos[vi + 2] = ll.z;
       let c;
       if (h > 2500) c = cSnow;
       else if (h > 2000) c = cRock.clone().lerp(cSnow, Math.min(1, (h - 2000) / 500));
@@ -568,7 +594,7 @@ function buildTrees() {
       const h = heightAt(lat, lon);
       if (h > 2150 || h < 450) continue;
       const ll = llToXZ(lat, lon);
-      pv.set(ll.x, h, ll.z);
+      pv.set(ll.x, h + terrainDetail(lat, lon, h / ELEV_EXAG), ll.z);
       q.identity();
       const sc2 = 0.7 + rnd() * 0.9;
       sc.set(sc2, sc2 * (0.8 + rnd() * 0.6), sc2);
@@ -801,26 +827,70 @@ function buildStationVisual(st) {
   const yaw = Math.atan2(tan.x, tan.z);
   const nrm = new THREE.Vector3(-tan.z, 0, tan.x).normalize();
   const side = st.user ? st.side || 1 : 1;
+  const px = p.x + nrm.x * 2.3 * side, pz = p.z + nrm.z * 2.3 * side;
   const plat = new THREE.Mesh(
     new THREE.BoxGeometry(2.4, 0.55, 46),
     new THREE.MeshLambertMaterial({ color: 0xb9b3a6 })
   );
-  plat.position.set(p.x + nrm.x * 2.3 * side, p.y + 0.28, p.z + nrm.z * 2.3 * side);
+  plat.position.set(px, p.y + 0.28, pz);
   plat.rotation.y = yaw;
   g.add(plat);
-  if (st.major >= 1) {
-    const w = st.major === 2 ? 9 : 6, h = st.major === 2 ? 5.5 : 4;
-    const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, 10), new THREE.MeshLambertMaterial({ color: 0xd8cfbf }));
-    body.position.set(p.x + nrm.x * 5.2 * side, p.y + h / 2, p.z + nrm.z * 5.2 * side);
-    body.rotation.y = yaw;
-    g.add(body);
-    const roof = new THREE.Mesh(new THREE.ConeGeometry(w * 0.78, 2.2, 4), new THREE.MeshLambertMaterial({ color: 0x7a3b2e }));
-    roof.position.set(body.position.x, p.y + h + 1.1, body.position.z);
-    roof.rotation.y = yaw + Math.PI / 4;
-    g.add(roof);
+  const yellow = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.06, 44), new THREE.MeshLambertMaterial({ color: 0xd9b23a }));
+  yellow.position.set(px - nrm.x * 0.9 * side, p.y + 0.57, pz - nrm.z * 0.9 * side);
+  yellow.rotation.y = yaw;
+  g.add(yellow);
+  const nCarsMajor = st.major === 2 ? 2 : st.major === 1 ? 1 : 0;
+  if (nCarsMajor) {
+    const w = st.major === 2 ? 11 : 7, dep = 8, h = st.major === 2 ? 4.6 : 3.8;
+    const wallMat = new THREE.MeshLambertMaterial({ color: 0xefe7d3 });
+    const stoneMat = new THREE.MeshLambertMaterial({ color: 0x8d8677 });
+    const woodMat = new THREE.MeshLambertMaterial({ color: 0x5f4430 });
+    const roofMat = new THREE.MeshLambertMaterial({ color: 0x6d3f2f });
+    const glassMat = new THREE.MeshLambertMaterial({ color: 0x223140 });
+    const b = new THREE.Group();
+    b.position.set(px + nrm.x * 3.6 * side, p.y, pz + nrm.z * 3.6 * side);
+    b.rotation.y = yaw;
+    const faceX = side * (w / 2 + 0.04);
+    const base = new THREE.Mesh(new THREE.BoxGeometry(w + 0.5, 0.9, dep + 0.5), stoneMat);
+    base.position.y = 0.45;
+    b.add(base);
+    const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, dep), wallMat);
+    body.position.y = 0.9 + h / 2;
+    b.add(body);
+    const ridge = h * 0.62;
+    const slopeLen = Math.hypot(dep / 2 + 0.8, ridge);
+    for (const s2 of [-1, 1]) {
+      const slope = new THREE.Mesh(new THREE.BoxGeometry(w + 1.2, 0.22, slopeLen), roofMat);
+      slope.position.set(0, 0.9 + h + ridge / 2, 0);
+      slope.rotation.x = s2 * Math.atan2(ridge, dep / 2 + 0.8);
+      slope.position.z = s2 * (dep / 4 + 0.2);
+      b.add(slope);
+    }
+    for (const off of [-dep / 3.2, 0, dep / 3.2]) {
+      const win = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.2, 1.3), glassMat);
+      win.position.set(faceX, 0.9 + h * 0.58, off);
+      b.add(win);
+    }
+    const door = new THREE.Mesh(new THREE.BoxGeometry(0.12, 2.1, 1.05), woodMat);
+    door.position.set(faceX, 0.9 + 1.05, dep / 3.2 * 0.0);
+    b.add(door);
+    const canopyL = Math.min(40, 14 * nCarsMajor);
+    const canopy = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.14, canopyL), roofMat);
+    canopy.position.set(side * 0.9, 3.0, 0);
+    b.add(canopy);
+    for (const zz of [-canopyL / 2 + 1.2, canopyL / 2 - 1.2]) {
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 2.5, 6), woodMat);
+      post.position.set(side * 1.6, 1.7, zz);
+      b.add(post);
+    }
+    g.add(b);
   }
+  const sign = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.55, 0.08), new THREE.MeshLambertMaterial({ color: 0x1c3f94 }));
+  sign.position.set(px + nrm.x * 1.15 * side, p.y + 2.0, pz);
+  sign.rotation.y = yaw;
+  g.add(sign);
   const label = labelSprite(st.name, st.major);
-  label.position.set(p.x, p.y + 12, p.z);
+  label.position.set(p.x, p.y + 13, p.z);
   g.add(label);
   scene.add(g);
   stationGroups.push(g);
@@ -878,41 +948,73 @@ function buildTrain(rameKey, nCars) {
   const bodyMat = new THREE.MeshLambertMaterial({ color: R.body });
   const bandMat = new THREE.MeshLambertMaterial({ color: R.band });
   const roofMat = new THREE.MeshLambertMaterial({ color: R.roof });
-  const glassMat = new THREE.MeshLambertMaterial({ color: 0x183040 });
+  const glassMat = new THREE.MeshLambertMaterial({ color: 0x18242e });
   const wheelMat = new THREE.MeshLambertMaterial({ color: 0x141414 });
+  const noseMat = new THREE.MeshLambertMaterial({ color: R.nose ?? R.body });
+  const frontMat = new THREE.MeshLambertMaterial({ color: R.front ?? R.band });
+  const winCols = rameKey === "z850" ? 4 : 5;
   for (let i = 0; i < nCars; i++) {
     const car = new THREE.Group();
     const first = i === 0, last = i === nCars - 1;
     const body = new THREE.Mesh(new THREE.BoxGeometry(carW, carH, carL), bodyMat);
     body.position.y = 1.9;
     car.add(body);
-    const band = new THREE.Mesh(new THREE.BoxGeometry(carW + 0.04, 1.05, carL * 0.92), glassMat);
-    band.position.y = 2.55;
-    car.add(band);
-    const stripe = new THREE.Mesh(new THREE.BoxGeometry(carW + 0.05, 0.35, carL * 0.98), bandMat);
-    stripe.position.y = 1.15;
-    car.add(stripe);
-    const roof = new THREE.Mesh(new THREE.BoxGeometry(carW * 0.9, 0.25, carL * 0.96), roofMat);
-    roof.position.y = carH + 1.9;
+    const roofR = carW * 0.5 * 0.94;
+    const roof = new THREE.Mesh(new THREE.CylinderGeometry(roofR, roofR, carL * 0.97, 14, 1, false, 0, Math.PI), roofMat);
+    roof.rotation.x = Math.PI / 2;
+    roof.rotation.y = Math.PI;
+    roof.position.y = carH + 1.9 - 0.12;
     car.add(roof);
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(carW + 0.05, 0.32, carL * 0.98), bandMat);
+    stripe.position.y = 1.25;
+    car.add(stripe);
+    const winY = 2.62, winW = 0.06;
+    for (const sgn2 of [-1, 1]) {
+      for (let w = 0; w < winCols; w++) {
+        const wz = -carL * 0.38 + (w * (carL * 0.76)) / (winCols - 1);
+        const win = new THREE.Mesh(new THREE.BoxGeometry(winW, 0.95, 1.55), glassMat);
+        win.position.set(sgn2 * (carW / 2 + 0.015), winY, wz);
+        car.add(win);
+      }
+    }
+    for (const dz of [-carL * 0.3, carL * 0.3]) {
+      const door = new THREE.Mesh(new THREE.BoxGeometry(carW + 0.06, 1.55, 1.15), bandMat);
+      door.position.set(0, 1.85, dz);
+      car.add(door);
+      for (const sgn2 of [-1, 1]) {
+        const dwin = new THREE.Mesh(new THREE.BoxGeometry(winW, 0.6, 0.85), glassMat);
+        dwin.position.set(sgn2 * (carW / 2 + 0.035), 2.35, dz);
+        car.add(dwin);
+      }
+    }
     for (const dz of [-carL / 4, carL / 4]) {
-      const bogie = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.55, 2.6), wheelMat);
+      const bogie = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.5, 2.6), wheelMat);
       bogie.position.set(0, 0.45, dz);
       car.add(bogie);
+      for (const ax of [-0.85, 0.85]) {
+        const axle = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.34, 1.9, 10), wheelMat);
+        axle.rotation.x = Math.PI / 2;
+        axle.position.set(0, 0.4, dz + ax);
+        car.add(axle);
+      }
     }
     if (first || last) {
       const sgn = first ? 1 : -1;
-      const nose = new THREE.Mesh(new THREE.BoxGeometry(carW * 0.9, carH * 0.72, 1.6), bodyMat);
-      nose.position.set(0, 1.9, sgn * (carL / 2 + 0.75));
-      nose.rotation.x = sgn * 0.28;
+      const nose = new THREE.Mesh(new THREE.BoxGeometry(carW * 0.96, carH * 0.78, 1.8), noseMat);
+      nose.position.set(0, 2.0, sgn * (carL / 2 + 0.85));
+      nose.rotation.x = sgn * 0.22;
       car.add(nose);
-      const vis = new THREE.Mesh(new THREE.BoxGeometry(carW * 0.75, 0.8, 0.3), glassMat);
-      vis.position.set(0, 2.7, sgn * (carL / 2 + 0.9));
-      vis.rotation.x = sgn * 0.28;
+      const face = new THREE.Mesh(new THREE.BoxGeometry(carW * 0.9, carH * 0.62, 0.12), frontMat);
+      face.position.set(0, 2.05, sgn * (carL / 2 + 1.72));
+      face.rotation.x = sgn * 0.22;
+      car.add(face);
+      const vis = new THREE.Mesh(new THREE.BoxGeometry(carW * 0.8, 0.85, 0.3), glassMat);
+      vis.position.set(0, 2.75, sgn * (carL / 2 + 0.95));
+      vis.rotation.x = sgn * 0.22;
       car.add(vis);
       for (const lx of [-0.8, 0.8]) {
-        const light = new THREE.Mesh(new THREE.SphereGeometry(0.16, 8, 8), new THREE.MeshBasicMaterial({ color: 0xfff6cc }));
-        light.position.set(lx, 1.3, sgn * (carL / 2 + 1.4));
+        const light = new THREE.Mesh(new THREE.SphereGeometry(0.17, 8, 8), new THREE.MeshBasicMaterial({ color: 0xfff6cc }));
+        light.position.set(lx, 1.25, sgn * (carL / 2 + 1.78));
         car.add(light);
       }
     }
