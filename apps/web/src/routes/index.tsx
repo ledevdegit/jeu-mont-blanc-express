@@ -1,4 +1,6 @@
-import { createFileRoute, redirect } from "@tanstack/react-router";
+import { useEffect } from "react";
+
+import { createFileRoute } from "@tanstack/react-router";
 
 import { useAppName } from "../app-name";
 import { useRootScreens } from "../root-screens";
@@ -25,23 +27,25 @@ const PlainStarter = ({ texts, appName, paths }: StarterScreenProps) => (
   </main>
 );
 
-/** The starter page: the contributed screen when there is one (`root-screens.tsx`), else a plain one. */
+/**
+ * The game lives in `public/game/` (self-contained Three.js app). On the
+ * browser, `/` hands control straight to it; the starter screen only shows
+ * during SSR and hydration.
+ */
 const Home = () => {
   const appName = useAppName();
   const { screens, texts } = useRootScreens();
   const Screen = screens.Starter ?? PlainStarter;
 
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      window.location.replace("/game/index.html");
+    }
+  }, []);
+
   return <Screen texts={texts} appName={appName} paths={STARTER_PATHS} />;
 };
 
 export const Route = createFileRoute("/")({
-  beforeLoad: ({ context }) => {
-    const to = context.landingPath();
-
-    if (to !== undefined && to !== "" && to !== "/") {
-      // oxlint-disable-next-line typescript/only-throw-error -- TanStack Router's redirect is thrown, by design
-      throw redirect({ href: to });
-    }
-  },
   component: Home,
 });

@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mont-Blanc Express — Le jeu</title>
+    <style>
+      :root { color-scheme: dark; }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1420;
+        font-family: "Segoe UI", system-ui, -apple-system, sans-serif; color: #eaf2fa; }
+      #app { position: fixed; inset: 0; }
+      canvas.webgl { display: block; }
+      /* ---------- HUD ---------- */
+      #hud { position: fixed; inset: 0; pointer-events: none; display: none; }
+      .panel { background: rgba(8, 18, 30, 0.78); border: 1px solid rgba(120,180,230,.25);
+        border-radius: 10px; backdrop-filter: blur(6px); }
+      #speedo { position: absolute; left: 16px; bottom: 16px; padding: 10px 14px; min-width: 190px; }
+      #speedo .v { font-size: 34px; font-weight: 700; line-height: 1; }
+      #speedo .v small { font-size: 13px; font-weight: 400; opacity: .7; }
+      #speedo .row { display: flex; gap: 6px; margin-top: 6px; align-items: center; font-size: 11px; opacity: .85; }
+      .bar { flex: 1; height: 7px; background: #12283c; border-radius: 4px; overflow: hidden; }
+      .bar > i { display: block; height: 100%; width: 0%; }
+      #thrBar > i { background: #4fc06a; }
+      #brkBar > i { background: #e05a4e; }
+      #next { position: absolute; top: 14px; left: 50%; transform: translateX(-50%);
+        padding: 8px 18px; text-align: center; min-width: 280px; }
+      #next .l1 { font-size: 11px; letter-spacing: .12em; opacity: .65; text-transform: uppercase; }
+      #next .l2 { font-size: 19px; font-weight: 700; }
+      #next .l3 { font-size: 12px; opacity: .8; }
+      #minimap { position: absolute; top: 14px; right: 14px; padding: 6px; }
+      #minimap canvas { display: block; width: 190px; height: 260px; border-radius: 6px; }
+      #notify { position: absolute; top: 90px; left: 50%; transform: translateX(-50%);
+        padding: 8px 16px; font-size: 14px; opacity: 0; transition: opacity .4s; text-align: center; }
+      #keys { position: absolute; right: 14px; bottom: 16px; padding: 10px 12px; font-size: 11.5px;
+        line-height: 1.7; opacity: .92; }
+      #keys b { color: #8fd0ff; font-weight: 600; }
+      #score { position: absolute; left: 16px; top: 14px; padding: 8px 14px; font-size: 13px; }
+      #msg { position: absolute; left: 50%; bottom: 110px; transform: translateX(-50%);
+        padding: 8px 18px; font-size: 14px; opacity: 0; transition: opacity .3s; }
+      /* ---------- menus ---------- */
+      .screen { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+        background: radial-gradient(1200px 700px at 50% 30%, #14304d 0%, #0b1420 60%);
+        z-index: 20; }
+      .card { width: min(720px, 92vw); max-height: 92vh; overflow: auto; padding: 26px 30px;
+        background: rgba(10, 22, 36, .92); border: 1px solid rgba(120,180,230,.3);
+        border-radius: 14px; box-shadow: 0 20px 60px rgba(0,0,0,.5); }
+      .card h1 { margin: 0 0 2px; font-size: 26px; }
+      .card h1 span { color: #e50051; }
+      .card .sub { opacity: .7; font-size: 13px; margin-bottom: 18px; }
+      .card h2 { font-size: 12px; letter-spacing: .14em; text-transform: uppercase; opacity: .6; margin: 18px 0 8px; }
+      .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+      .chip { pointer-events: auto; cursor: pointer; padding: 7px 12px; border-radius: 8px; font-size: 13px;
+        background: #142c44; border: 1px solid #2a4a6a; color: #dceaff; transition: all .15s; }
+      .chip:hover { border-color: #6db2e8; }
+      .chip.sel { background: #0f4f7d; border-color: #8fd0ff; box-shadow: 0 0 0 1px #8fd0ff; }
+      .chips.cols { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
+      .btnrow { display: flex; gap: 10px; margin-top: 22px; align-items: center; }
+      .btn { pointer-events: auto; cursor: pointer; border: 0; border-radius: 9px; padding: 11px 22px;
+        font-size: 15px; font-weight: 600; background: #e50051; color: #fff; }
+      .btn:hover { filter: brightness(1.1); }
+      .btn.ghost { background: #1d3a57; }
+      .note { font-size: 11.5px; opacity: .55; margin-top: 16px; line-height: 1.6; }
+      .note a { color: #8fd0ff; }
+      #loading { z-index: 30; }
+      #loading .card { width: min(520px, 92vw); }
+      #loadbar { height: 8px; background: #12283c; border-radius: 4px; overflow: hidden; margin-top: 14px; }
+      #loadbar > i { display: block; height: 100%; width: 0%; background: #4fc06a; transition: width .3s; }
+      #loadstep { font-size: 13px; opacity: .8; margin-top: 8px; }
+      .hidden { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+
+    <div id="hud">
+      <div id="next" class="panel">
+        <div class="l1">Prochain arrêt</div>
+        <div class="l2">—</div>
+        <div class="l3">—</div>
+      </div>
+      <div id="score" class="panel">Service : 0 pt</div>
+      <div id="minimap" class="panel"><canvas width="380" height="520"></canvas></div>
+      <div id="speedo" class="panel">
+        <div class="v"><span id="spd">0</span> <small>km/h</small></div>
+        <div class="row">Traction<div class="bar" id="thrBar"><i></i></div></div>
+        <div class="row">Frein<div class="bar" id="brkBar"><i></i></div></div>
+        <div class="row"><span id="grade">Rampe 0 ‰</span></div>
+      </div>
+      <div id="notify" class="panel"></div>
+      <div id="msg" class="panel"></div>
+      <div id="keys" class="panel">
+        <b>↑ / Z</b> traction &nbsp; <b>↓ / S</b> frein &nbsp; <b>Espace</b> portes<br />
+        <b>G</b> aiguillage &nbsp; <b>C</b> vue &nbsp; <b>É</b> créer une gare &nbsp; <b>Suppr</b> retirer gare<br />
+        <b>Souris</b> orbite &nbsp; <b>Molette</b> zoom &nbsp; <b>Échap</b> menu
+      </div>
+    </div>
+
+    <div id="menu" class="screen">
+      <div class="card">
+        <h1>Mont-Blanc <span>Express</span></h1>
+        <div class="sub">Conduisez la ligne Saint-Gervais – Le Fayet ↔ Martigny (voie métrique, 850 V, 3<sup>e</sup> rail).</div>
+
+        <h2>Gare de départ</h2>
+        <div class="chips cols" id="stations"></div>
+
+        <h2>Sens</h2>
+        <div class="chips" id="dir">
+          <div class="chip sel" data-v="up">→ Vallorcine / Martigny (montée)</div>
+          <div class="chip" data-v="down">→ Saint-Gervais-Le Fayet (descente)</div>
+        </div>
+
+        <h2>Rame</h2>
+        <div class="chips" id="rame"></div>
+
+        <h2>Composition</h2>
+        <div class="chips" id="cars"></div>
+
+        <div class="btnrow">
+          <button class="btn" id="go">Conduire</button>
+          <button class="btn ghost" id="reset">Réinitialiser mes gares</button>
+        </div>
+
+        <div class="note">
+          Tracé, gares, viaducs, tunnels et forêts chargés en direct depuis
+          <b>OpenStreetMap</b> (© contributeurs, ODbL) via Overpass API. Relief : tuiles de terrain
+          Mapzen / AWS Open Data. Fonds de référence : <b>IGN Géoplateforme</b> (France),
+          <b>Swisstopo</b> (Suisse). Données des lieux (viaduc Sainte-Marie, tunnel du Col des Montets…)
+          issues des sources publiques OSM / Wikipédia.
+        </div>
+      </div>
+    </div>
+
+    <div id="loading" class="screen hidden">
+      <div class="card">
+        <h1>Chargement de la ligne…</h1>
+        <div class="sub">Téléchargement du tracé OSM, du relief et de la couverture forestière.</div>
+        <div id="loadbar"><i></i></div>
+        <div id="loadstep">Initialisation…</div>
+      </div>
+    </div>
+
+    <script type="importmap">
+      { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+    </script>
+    <script type="module" src="./game.js"></script>
+  </body>
+</html>
