@@ -19,6 +19,8 @@ const TILE_Z = 11;
 const ELEV_URL = (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 const ELEV_EXAG = 2.2;
 const ELEV_API = { grid: null, mode: "tiles" };
+const SAT_URL = (z, x, y) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`;
+const SAT = { tex: null, lat0: 0, lat1: 0, lon0: 0, lon1: 0 };
 
 const MARGIN_LAT = 0.1, MARGIN_LON_W = 0.11, MARGIN_LON_E = 0.14;
 function fbm2(x, y, seed) {
@@ -498,6 +500,65 @@ function initScene() {
   });
 }
 
+function terrainExtent() {
+  let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+  for (const p of S.track) {
+    minLat = Math.min(minLat, p.lat); maxLat = Math.max(maxLat, p.lat);
+    minLon = Math.min(minLon, p.lon); maxLon = Math.max(maxLon, p.lon);
+  }
+  minLat -= MARGIN_LAT; maxLat += MARGIN_LAT; minLon -= MARGIN_LON_W; maxLon += MARGIN_LON_E;
+  return { minLat, maxLat, minLon, maxLon };
+}
+function satTileSpanMeters(z) {
+  return (40075017 * COS0) / 2 ** z;
+}
+async function loadSatellite() {
+  const ext = terrainExtent();
+  const latMid = (ext.minLat + ext.maxLat) / 2;
+  let z = 10, tx = 0, ty = 0;
+  for (let zz = 15; zz >= 9; zz--) {
+    const span = satTileSpanMeters(zz);
+    tx = Math.ceil((((ext.maxLon - ext.minLon) * 111320 * COS0) / span));
+    ty = Math.ceil((((ext.maxLat - ext.minLat) * 111320) / span));
+    if (tx * ty <= 160 && tx * 256 <= 8192 && ty * 256 <= 8192) { z = zz; break; }
+  }
+  const span = satTileSpanMeters(z);
+  const x0 = tileX(ext.minLon, z), y0 = tileY(ext.maxLat, z);
+  SAT.lat0 = ext.minLat; SAT.lat1 = ext.maxLat; SAT.lon0 = ext.minLon; SAT.lon1 = ext.maxLon;
+  SAT.z = z; SAT.x0 = x0; SAT.y0 = y0; SAT.tx = tx; SAT.ty = ty;
+  const cv = document.createElement("canvas");
+  cv.width = tx * 256; cv.height = ty * 256;
+  const ctx = cv.getContext("2d");
+  ctx.fillStyle = "#5d7050";
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  const jobs = [];
+  for (let j = 0; j < ty; j++) for (let i = 0; i < tx; i++) jobs.push({ i, j });
+  let done = 0, ok = 0;
+  const grab = (job) => new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    let settled2 = false;
+    const fin = (success) => {
+      if (settled2) return;
+      settled2 = true;
+      if (success) { try { ctx.drawImage(img, job.i * 256, job.j * 256); ok++; } catch (e) {} }
+      done++;
+      progress(72 + (done / jobs.length) * 6, `Imagerie satellite : ${done}/${jobs.length} tuiles`);
+      resolve();
+    };
+    img.onload = () => fin(true);
+    img.onerror = () => fin(false);
+    img.src = SAT_URL(z, x0 + job.i, y0 + job.j);
+    setTimeout(() => fin(false), 15000);
+  });
+  for (let k = 0; k < jobs.length; k += 10) await Promise.all(jobs.slice(k, k + 10).map(grab));
+  if (ok < jobs.length * 0.3) { SAT.tex = null; return; }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = renderer ? renderer.capabilities.getMaxAnisotropy() : 4;
+  SAT.tex = tex;
+}
+
 function pointInForests(lat, lon) {
   if (!S.forests.length) return false;
   for (const poly of S.forests) {
@@ -512,17 +573,14 @@ function pointInForests(lat, lon) {
 }
 
 function buildTerrain() {
-  let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
-  for (const p of S.track) {
-    minLat = Math.min(minLat, p.lat); maxLat = Math.max(maxLat, p.lat);
-    minLon = Math.min(minLon, p.lon); maxLon = Math.max(maxLon, p.lon);
-  }
-  minLat -= MARGIN_LAT; maxLat += MARGIN_LAT; minLon -= MARGIN_LON_W; maxLon += MARGIN_LON_E;
+  const ext = terrainExtent();
+  const minLat = ext.minLat, maxLat = ext.maxLat, minLon = ext.minLon, maxLon = ext.maxLon;
   const N = 300;
   const c0 = llToXZ(maxLat, minLon), c1 = llToXZ(minLat, maxLon);
   const geo = new THREE.BufferGeometry();
   const pos = new Float32Array((N + 1) * (N + 1) * 3);
   const col = new Float32Array((N + 1) * (N + 1) * 3);
+  const uv = new Float32Array((N + 1) * (N + 1) * 2);
   const latStep = (maxLat - minLat) / N, lonStep = (maxLon - minLon) / N;
   const cGreen = new THREE.Color(0x51724a), cRock = new THREE.Color(0x8b8578),
     cSnow = new THREE.Color(0xf4f8fb), cField = new THREE.Color(0x7d8f5a),
@@ -535,6 +593,12 @@ function buildTerrain() {
       const ll = llToXZ(lat, lon);
       const h = heightAt(lat, lon);
       pos[vi] = ll.x; pos[vi + 1] = h + terrainDetail(lat, lon, h / ELEV_EXAG); pos[vi + 2] = ll.z;
+      const uvBase = vi / 3 * 2;
+      const s2 = Math.sin((lat * Math.PI) / 180);
+      const fx = ((lon + 180) / 360) * 2 ** SAT.z;
+      const fy = (0.5 - Math.log((1 + s2) / (1 - s2)) / (4 * Math.PI)) * 2 ** SAT.z;
+      uv[uvBase] = (fx - SAT.x0) / SAT.tx;
+      uv[uvBase + 1] = (fy - SAT.y0) / SAT.ty;
       let c;
       if (h > 2500) c = cSnow;
       else if (h > 2000) c = cRock.clone().lerp(cSnow, Math.min(1, (h - 2000) / 500));
@@ -553,9 +617,12 @@ function buildTerrain() {
     }
   geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
   geo.setAttribute("color", new THREE.BufferAttribute(col, 3));
+  geo.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
   geo.setIndex(idx);
   geo.computeVertexNormals();
-  terrainMesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true }));
+  terrainMesh = new THREE.Mesh(geo, SAT.tex
+    ? new THREE.MeshLambertMaterial({ map: SAT.tex })
+    : new THREE.MeshLambertMaterial({ vertexColors: true }));
   scene.add(terrainMesh);
 }
 
@@ -1422,17 +1489,18 @@ function backToMenu() {
   buildSamples();
   await loadTiles();
   await ensureElevation();
-  progress(72, "Assemblage du relief...");
+  progress(71, "Imagerie satellite (Esri World Imagery)...");
   bakeElevation();
+  await loadSatellite();
   buildTerrain();
-  progress(78, "Forets (OSM natural=wood / landuse=forest)...");
+  progress(79, "Forets (OSM natural=wood / landuse=forest)...");
   await loadForests();
-  progress(84, "Voie, ballast et traverses...");
+  progress(85, "Voie, ballast et traverses...");
   buildTrack();
   buildStructures();
   buildStops();
   restoreUserStations();
-  progress(90, "Forets 3D...");
+  progress(91, "Forets 3D...");
   buildTrees();
   progress(100, "Pret !");
   fillMenu();
